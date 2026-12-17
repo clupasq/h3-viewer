@@ -368,19 +368,30 @@ class MapView {
     });
   }
 
-  /** Draw a polygon, given as a list of [lat, lng] pairs. */
-  drawPolygon(latLngs, { fillColor, strokeColor, lineWidth }) {
+  /**
+   * Draw a polygon, given as a list of [lat, lng] pairs. It's only filled if
+   * there is a fillColor, and only outlined if there is a strokeColor.
+   */
+  drawPolygon(
+    latLngs,
+    { fillColor, strokeColor, lineWidth = 1, lineDash = [] },
+  ) {
     this.context.beginPath();
     for (const { x, y } of this.toPositions(latLngs)) {
       this.context.lineTo(x, y);
     }
     this.context.closePath();
-    this.context.fillStyle = fillColor;
-    this.context.fill();
-    this.context.strokeStyle = strokeColor;
-    this.context.lineWidth = lineWidth;
-    this.context.lineJoin = "round";
-    this.context.stroke();
+    if (fillColor) {
+      this.context.fillStyle = fillColor;
+      this.context.fill();
+    }
+    if (strokeColor) {
+      this.context.strokeStyle = strokeColor;
+      this.context.lineWidth = lineWidth;
+      this.context.lineJoin = "round";
+      this.context.setLineDash(lineDash);
+      this.context.stroke();
+    }
   }
 
   /**
@@ -595,6 +606,10 @@ const SELECTED_CELL_STYLE = {
   ...CELL_STYLE,
   fillColor: "rgba(255, 165, 0, 0.2)",
 };
+// these are drawn on top of the regular cells
+const HIGHLIGHTED_CELL_STYLE = { fillColor: "rgba(51, 136, 255, 0.4)" };
+const SIBLING_CELL_STYLE = { fillColor: "rgba(51, 136, 255, 0.15)" };
+const PARENT_CELL_STYLE = { strokeColor: "#ffd600", lineDash: [8, 6] };
 
 /**
  * Return the ids of all the cells that are at least partially within bounds.
@@ -633,7 +648,8 @@ const getCellsInBounds = ({ north, south, east, west }, resolution) => {
  * Return the polygons to draw for a cell. They can extend past longitude -180 or
  * 180, as the map doesn't show anything there.
  */
-const getCellPolygons = (boundary) => {
+const getCellPolygons = (h3id) => {
+  const boundary = h3.cellToBoundary(h3id);
   // at(-1) is the last vertex, so this includes the edge closing the polygon
   const antimeridianCrossings = boundary.filter(
     ([, lng], i) => Math.abs(lng - boundary.at(i - 1)[1]) > 180,
@@ -721,6 +737,11 @@ var app = new Vue({
 
   computed: {},
 
+  watch: {
+    // another cell is highlighted now
+    "tooltip.h3id": () => map.scheduleRender(),
+  },
+
   methods: {
     h3ToInteger: function (h3id) {
       return BigInt("0x" + h3id).toString();
@@ -767,7 +788,7 @@ var app = new Vue({
       visibleCells = getCellsInBounds(map.getBounds(), this.currentH3Res).map(
         (h3id) => ({
           h3id,
-          polygons: getCellPolygons(h3.cellToBoundary(h3id)),
+          polygons: getCellPolygons(h3id),
         }),
       );
     },
@@ -783,11 +804,51 @@ var app = new Vue({
           map.drawPolygon(polygon, { ...style, lineWidth });
         }
       }
+      this.drawHighlight(lineWidth);
       for (const { h3id, polygons } of visibleCells) {
         for (const polygon of polygons) {
           map.drawLabel(h3id, polygon);
         }
       }
+    },
+
+    /**
+     * The cell under the mouse or, if there is none, the one that was searched.
+     */
+    getHighlightedCell: function () {
+      if (this.tooltip) return this.tooltip.h3id;
+      return visibleCells.find(({ h3id }) => h3id === this.searchH3Id)?.h3id;
+    },
+
+    /**
+     * Highlight a cell, its siblings (the cells with the same parent) and the
+     * outline of their parent.
+     */
+    drawHighlight: function (lineWidth) {
+      const highlighted = this.getHighlightedCell();
+      if (!highlighted) return;
+
+      const draw = (h3id, style) => {
+        for (const polygon of getCellPolygons(h3id)) {
+          map.drawPolygon(polygon, style);
+        }
+      };
+
+      // the searched cell already stands out, by having its own color
+      if (highlighted !== this.searchH3Id) {
+        draw(highlighted, HIGHLIGHTED_CELL_STYLE);
+      }
+
+      const resolution = h3.getResolution(highlighted);
+      if (resolution === 0) return; // there is no parent
+
+      const parent = h3.cellToParent(highlighted, resolution - 1);
+      for (const sibling of h3.cellToChildren(parent, resolution)) {
+        if (sibling !== highlighted && sibling !== this.searchH3Id) {
+          draw(sibling, SIBLING_CELL_STYLE);
+        }
+      }
+      draw(parent, { ...PARENT_CELL_STYLE, lineWidth });
     },
 
     showTooltip: function ({ lat, lng, x, y }) {
