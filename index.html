@@ -20,14 +20,6 @@
       gtag("config", "G-DBTGVHLGBT");
     </script>
     <!-- end Google tag -->
-    <link
-      rel="stylesheet"
-      href="https://maxcdn.bootstrapcdn.com/bootstrap/4.5.2/css/bootstrap.min.css"
-    />
-    <link
-      rel="stylesheet"
-      href="https://cdn.jsdelivr.net/npm/bootstrap-icons@1.4.1/font/bootstrap-icons.css"
-    />
     <script src="https://cdn.jsdelivr.net/npm/vue@2/dist/vue.min.js"></script>
     <script src="./h3.js"></script>
     <link rel="stylesheet" href="style.css" type="text/css" media="all" />
@@ -38,81 +30,48 @@
       <div id="mapid" class="fillScreen"></div>
 
       <div class="toolbox">
-        <form id="goto" v-on:submit.prevent="gotoLocation">
-          <div class="input-group has-validation">
-            <input
-              type="text"
-              class="form-control :invalid"
-              v-model="gotoLatLon"
-              placeholder="lat,lon"
-            />
-            <div class="input-group-append">
-              <button type="submit" class="btn btn-primary">Go</button>
-            </div>
-          </div>
+        <form id="goto" class="search-form" v-on:submit.prevent="gotoLocation">
+          <input type="text" v-model="gotoLatLon" placeholder="lat,lon" />
+          <button type="submit">Go</button>
         </form>
 
         <br />
 
-        <form id="find" v-on:submit.prevent="findH3">
-          <div class="input-group has-validation">
-            <input
-              type="text"
-              class="form-control :invalid"
-              v-model="searchH3Id"
-              placeholder="valid H3 id"
-            />
-            <div class="input-group-append">
-              <button type="submit" class="btn btn-primary">Find</button>
-            </div>
-          </div>
+        <form id="find" class="search-form" v-on:submit.prevent="findH3">
+          <input type="text" v-model="searchH3Id" placeholder="valid H3 id" />
+          <button type="submit">Find</button>
         </form>
 
         <hr />
         Current H3 resolution: <b>{{ currentH3Res }}</b>
         <hr />
-        <div>
-          <small class="text-muted">Click an H3 cell to copy its id as:</small>
-          <div class="mt-1">
-            <div class="form-check form-check-inline">
-              <input
-                class="form-check-input"
-                type="radio"
-                name="formatOptions"
-                id="formatString"
-                :value="false"
-                v-model="useIntegerFormat"
-              />
-              <label class="form-check-label" for="formatString"
-                ><small class="text-muted">String</small></label
-              >
-            </div>
-            <div class="form-check form-check-inline">
-              <input
-                class="form-check-input"
-                type="radio"
-                name="formatOptions"
-                id="formatInteger"
-                :value="true"
-                v-model="useIntegerFormat"
-              />
-              <label class="form-check-label" for="formatInteger"
-                ><small class="text-muted">Integer</small></label
-              >
-            </div>
-          </div>
+        <div class="options">
+          <div>Click an H3 cell to copy its id as:</div>
+          <label>
+            <input
+              type="radio"
+              name="formatOptions"
+              :value="false"
+              v-model="useIntegerFormat"
+            />
+            String
+          </label>
+          <label>
+            <input
+              type="radio"
+              name="formatOptions"
+              :value="true"
+              v-model="useIntegerFormat"
+            />
+            Integer
+          </label>
         </div>
         <hr />
-        <div class="form-check">
-          <input
-            class="form-check-input"
-            type="checkbox"
-            id="showCellIds"
-            v-model="showCellIds"
-          />
-          <label class="form-check-label" for="showCellIds"
-            ><small class="text-muted">Show cell IDs</small></label
-          >
+        <div class="options">
+          <label>
+            <input type="checkbox" v-model="showCellIds" />
+            Show cell IDs
+          </label>
         </div>
         <br />
         <dl class="cell-info">

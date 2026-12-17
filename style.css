@@ -1,5 +1,26 @@
+* {
+    box-sizing: border-box;
+}
+
 html, body {
     height: 100%;
+}
+
+body {
+    margin: 0;
+    font-family: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+    font-size: 16px;
+    line-height: 1.5;
+    color: #212529;
+}
+
+a {
+    color: #007bff;
+    text-decoration: none;
+}
+
+a:hover {
+    text-decoration: underline;
 }
 
 .fillScreen {
@@ -20,6 +41,64 @@ html, body {
     padding: 16px;
     max-height: calc(100% - 32px);
     overflow-y: auto;
+}
+
+.toolbox hr {
+    margin: 16px 0;
+    border: 0;
+    border-top: 1px solid rgba(0, 0, 0, 0.1);
+}
+
+.search-form {
+    display: flex;
+}
+
+.search-form input,
+.search-form button {
+    padding: 6px 12px;
+    border: 1px solid #ced4da;
+    font: inherit;
+}
+
+.search-form input {
+    flex: 1;
+    min-width: 0; /* allow it to shrink, to make room for the button */
+    border-radius: 4px 0 0 4px;
+    color: #495057;
+}
+
+.search-form input:focus {
+    border-color: #80bdff;
+    outline: 0;
+    box-shadow: 0 0 0 3px rgba(0, 123, 255, 0.25);
+}
+
+.search-form button {
+    border-color: #007bff;
+    border-radius: 0 4px 4px 0;
+    background-color: #007bff;
+    color: #fff;
+    cursor: pointer;
+}
+
+.search-form button:hover {
+    background-color: #0069d9;
+}
+
+.options {
+    font-size: 13px;
+    color: #6c757d;
+}
+
+.options label {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    margin-right: 12px;
+}
+
+.options input {
+    margin: 0;
 }
 
 [v-cloak] {
