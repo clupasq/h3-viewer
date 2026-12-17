@@ -97,6 +97,9 @@ class TileCache {
  * - onClick({ lat, lng, x, y }): the map was clicked or tapped
  * - onHover({ lat, lng, x, y }): the mouse moved; called with null when it left
  *
+ * The world is shown only once. When zoomed out so far that there's space around
+ * it, that space stays empty and doesn't react to clicking or hovering.
+ *
  * x and y are always in pixels, relative to the top-left corner of the map.
  */
 class MapView {
@@ -230,14 +233,28 @@ class MapView {
     this.moveView(position, position, newZoom - this.zoom);
   }
 
+  /** The visible part of the world. */
   getBounds() {
-    const topLeft = this.toLatLng({ x: 0, y: 0 });
-    const bottomRight = this.toLatLng({ x: this.width, y: this.height });
+    const { left, top, right, bottom } = this.getWorldRectangle();
+    const topLeft = this.toLatLng({ x: left, y: top });
+    const bottomRight = this.toLatLng({ x: right, y: bottom });
     return {
       north: topLeft.lat,
       west: topLeft.lng,
       south: bottomRight.lat,
       east: bottomRight.lng,
+    };
+  }
+
+  /** The part of the canvas that is covered by the world. */
+  getWorldRectangle() {
+    const origin = this.getOrigin();
+    const worldSize = WebMercator.worldSize(this.zoom);
+    return {
+      left: Math.max(-origin.x, 0),
+      top: Math.max(-origin.y, 0),
+      right: Math.min(worldSize - origin.x, this.width),
+      bottom: Math.min(worldSize - origin.y, this.height),
     };
   }
 
@@ -272,8 +289,20 @@ class MapView {
     }
     this.context.setTransform(this.pixelRatio, 0, 0, this.pixelRatio, 0, 0);
     this.context.clearRect(0, 0, this.width, this.height);
+
+    this.context.save();
+    this.clipToWorld();
     this.drawTiles();
     this.onDraw();
+    this.context.restore();
+  }
+
+  /** Prevent drawing past the edges of the world. */
+  clipToWorld() {
+    const { left, top, right, bottom } = this.getWorldRectangle();
+    this.context.beginPath();
+    this.context.rect(left, top, right - left, bottom - top);
+    this.context.clip();
   }
 
   drawTiles() {
@@ -367,7 +396,8 @@ class MapView {
 
     const averageCharWidth = 0.6; // relative to the font size
     const fontSize = Math.min(
-      ((right - left) * 0.8) / (text.length * averageCharWidth),
+      (Math.min(right - left, bottom - top) * 0.9) /
+        (text.length * averageCharWidth),
       MapView.MAX_LABEL_FONT_PX,
     );
     if (fontSize < MapView.MIN_LABEL_FONT_PX) return;
@@ -386,9 +416,14 @@ class MapView {
     return { x: event.clientX - left, y: event.clientY - top };
   }
 
-  /** Describe a position the way onClick and onHover expect it. */
-  locate(position) {
-    return { ...position, ...this.toLatLng(position) };
+  /**
+   * Describe a position the way onClick and onHover expect it. Returns null if
+   * it's outside the world.
+   */
+  locate({ x, y }) {
+    const { left, top, right, bottom } = this.getWorldRectangle();
+    const isInWorld = x >= left && x <= right && y >= top && y <= bottom;
+    return isInWorld ? { x, y, ...this.toLatLng({ x, y }) } : null;
   }
 
   /** Panning (mouse or one finger), pinch zooming, clicking and hovering. */
@@ -453,7 +488,8 @@ class MapView {
     // Browsers send a click after dragging too, so isDragging is only reset by
     // the next pointerdown.
     this.canvas.addEventListener("click", (event) => {
-      if (!isDragging) this.onClick(this.locate(this.getPosition(event)));
+      const location = this.locate(this.getPosition(event));
+      if (location && !isDragging) this.onClick(location);
     });
 
     this.canvas.addEventListener("dblclick", (event) => {
@@ -513,6 +549,10 @@ class MapView {
 }
 
 const ZOOM_TO_H3_RES_CORRESPONDENCE = {
+  0: 0,
+  1: 0,
+  2: 0,
+  3: 0,
   4: 0,
   5: 1,
   6: 2,
@@ -541,7 +581,7 @@ for (const [zoom, res] of Object.entries(ZOOM_TO_H3_RES_CORRESPONDENCE)) {
   H3_RES_TO_ZOOM_CORRESPONDENCE[res] = Number(zoom);
 }
 
-const MIN_ZOOM = 4;
+const MIN_ZOOM = 0; // the whole world fits, even on a phone
 const MAX_ZOOM = 24;
 
 const getH3ResForMapZoom = (mapZoom) =>
@@ -550,7 +590,6 @@ const getH3ResForMapZoom = (mapZoom) =>
 const CELL_STYLE = {
   fillColor: "rgba(51, 136, 255, 0.2)",
   strokeColor: "#3388ff",
-  lineWidth: 3,
 };
 const SELECTED_CELL_STYLE = {
   ...CELL_STYLE,
@@ -561,27 +600,28 @@ const SELECTED_CELL_STYLE = {
  * Return the ids of all the cells that are at least partially within bounds.
  */
 const getCellsInBounds = ({ north, south, east, west }, resolution) => {
-  const centerLat = (north + south) / 2;
-  const centerLng = (east + west) / 2;
-
-  // H3 misinterprets polygons wider than 180 degrees, so each half of the area
-  // is handled separately.
-  const getCellsBetween = (fromLng, toLng) =>
-    h3.polygonToCells(
+  // H3 misinterprets polygons that are 180 degrees wide or more, so the area is
+  // split into narrower strips.
+  const STRIP_COUNT = 4;
+  const stripWidth = (east - west) / STRIP_COUNT;
+  const getCellsInStrip = (index) => {
+    const stripWest = west + index * stripWidth;
+    const stripEast = stripWest + stripWidth;
+    return h3.polygonToCells(
       [
-        [south, fromLng],
-        [north, fromLng],
-        [north, toLng],
-        [south, toLng],
+        [south, stripWest],
+        [north, stripWest],
+        [north, stripEast],
+        [south, stripEast],
       ],
       resolution,
     );
+  };
 
   const cells = [
-    ...getCellsBetween(west, centerLng),
-    ...getCellsBetween(centerLng, east),
+    ...[...Array(STRIP_COUNT).keys()].flatMap(getCellsInStrip),
     // in case the area is too small to contain the center of any cell
-    h3.latLngToCell(centerLat, centerLng, resolution),
+    h3.latLngToCell((north + south) / 2, (east + west) / 2, resolution),
   ];
 
   // polygonToCells only returns the cells that have their center in the polygon.
@@ -590,21 +630,47 @@ const getCellsInBounds = ({ north, south, east, west }, resolution) => {
 };
 
 /**
- * Cells at the antimeridian have longitudes close to both -180 and 180. Shift
- * them by 360 degrees where needed, so that the polygon is contiguous and on the
- * same side of the world as nearLng.
+ * Return the polygons to draw for a cell. They can extend past longitude -180 or
+ * 180, as the map doesn't show anything there.
  */
-const h3BoundsToPolygon = (h3Bounds, nearLng) => {
-  let previousLng = nearLng;
-  return h3Bounds.map(([lat, lng]) => {
-    if (lng - previousLng > 180) {
-      lng -= 360;
-    } else if (lng - previousLng < -180) {
-      lng += 360;
-    }
-    previousLng = lng;
-    return [lat, lng];
-  });
+const getCellPolygons = (boundary) => {
+  // at(-1) is the last vertex, so this includes the edge closing the polygon
+  const antimeridianCrossings = boundary.filter(
+    ([, lng], i) => Math.abs(lng - boundary.at(i - 1)[1]) > 180,
+  ).length;
+
+  if (antimeridianCrossings === 0) return [boundary];
+
+  // Going around a pole crosses the antimeridian once. Any other cell that
+  // crosses it also has to come back.
+  if (antimeridianCrossings % 2 === 1) return [getPolarCellPolygon(boundary)];
+
+  // one part of the cell is at the eastern edge of the map, the other at the
+  // western edge
+  const atEasternEdge = boundary.map(([lat, lng]) => [
+    lat,
+    lng < 0 ? lng + 360 : lng,
+  ]);
+  const atWesternEdge = atEasternEdge.map(([lat, lng]) => [lat, lng - 360]);
+  return [atEasternEdge, atWesternEdge];
+};
+
+/**
+ * On the map, a cell containing a pole is a band that covers all longitudes,
+ * between the cell's vertices and the top or bottom edge of the world.
+ */
+const getPolarCellPolygon = (boundary) => {
+  const vertices = [...boundary].sort(([, lngA], [, lngB]) => lngA - lngB);
+  const [firstLat, firstLng] = vertices[0];
+  const [lastLat, lastLng] = vertices.at(-1);
+  const poleLat = firstLat > 0 ? 90 : -90;
+  return [
+    [poleLat, lastLng - 360],
+    [lastLat, lastLng - 360],
+    ...vertices,
+    [firstLat, firstLng + 360],
+    [poleLat, firstLng + 360],
+  ];
 };
 
 /**
@@ -640,7 +706,7 @@ const copyToClipboard = (text) => {
 };
 
 let map;
-let visibleCells = []; // { h3id, polygon } objects
+let visibleCells = []; // { h3id, polygons } objects
 
 var app = new Vue({
   el: "#app",
@@ -701,18 +767,26 @@ var app = new Vue({
       visibleCells = getCellsInBounds(map.getBounds(), this.currentH3Res).map(
         (h3id) => ({
           h3id,
-          polygon: h3BoundsToPolygon(h3.cellToBoundary(h3id), map.lng),
+          polygons: getCellPolygons(h3.cellToBoundary(h3id)),
         }),
       );
     },
 
     drawCells: function () {
-      for (const { h3id, polygon } of visibleCells) {
+      // thinner lines when zoomed out, otherwise they cover most of the world
+      const lineWidth = map.zoom < 3 ? 1 : 3;
+
+      for (const { h3id, polygons } of visibleCells) {
         const isSelected = h3id === this.searchH3Id;
-        map.drawPolygon(polygon, isSelected ? SELECTED_CELL_STYLE : CELL_STYLE);
+        const style = isSelected ? SELECTED_CELL_STYLE : CELL_STYLE;
+        for (const polygon of polygons) {
+          map.drawPolygon(polygon, { ...style, lineWidth });
+        }
       }
-      for (const { h3id, polygon } of visibleCells) {
-        map.drawLabel(h3id, polygon);
+      for (const { h3id, polygons } of visibleCells) {
+        for (const polygon of polygons) {
+          map.drawLabel(h3id, polygon);
+        }
       }
     },
 

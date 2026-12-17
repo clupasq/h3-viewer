@@ -27,6 +27,7 @@ html, body {
 .map {
     position: relative;
     overflow: hidden;
+    background-color: #ddd;
 }
 
 .map canvas {
