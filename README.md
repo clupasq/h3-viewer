@@ -18,3 +18,5 @@ The link https://clupasq.github.io/h3-viewer/?h3=8a589c98475ffff will highlight 
 ## Other Tips
 
 Clicking on an H3 cell will select it and copy its ID to the clipboard. The desired format (string or integer) can be selected in the top-right corner or using the URL parameter like https://clupasq.github.io/h3-viewer/?useIntegerFormat=1
+
+The IDs of all cells can be shown on the map by using the "Show cell IDs" checkbox in the top-right corner or the URL parameter like https://clupasq.github.io/h3-viewer/?showCellIds=1

@@ -742,7 +742,7 @@ var app = new Vue({
     gotoLatLon: undefined,
     currentH3Res: undefined,
     useIntegerFormat: !!queryParams.useIntegerFormat,
-    showCellIds: false,
+    showCellIds: !!queryParams.showCellIds,
     hoveredH3Id: null,
     selectedH3Id: null, // it was clicked or searched
   },
