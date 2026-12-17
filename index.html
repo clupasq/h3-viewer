@@ -20,69 +20,58 @@
       gtag("config", "G-DBTGVHLGBT");
     </script>
     <!-- end Google tag -->
-    <script src="https://cdn.jsdelivr.net/npm/vue@2/dist/vue.min.js"></script>
     <script src="./h3.js"></script>
     <link rel="stylesheet" href="style.css" type="text/css" media="all" />
     <script defer src="./map.js"></script>
   </head>
   <body>
-    <div id="app" class="fillScreen" v-cloak>
+    <div id="app" class="fillScreen">
       <div id="mapid" class="fillScreen"></div>
 
       <div class="toolbox">
-        <form id="goto" class="search-form" v-on:submit.prevent="gotoLocation">
-          <input type="text" v-model="gotoLatLon" placeholder="lat,lon" />
+        <form id="goto" class="search-form">
+          <input type="text" id="gotoLatLon" placeholder="lat,lon" />
           <button type="submit">Go</button>
         </form>
 
         <br />
 
-        <form id="find" class="search-form" v-on:submit.prevent="findH3">
-          <input type="text" v-model="searchH3Id" placeholder="valid H3 id" />
+        <form id="find" class="search-form">
+          <input type="text" id="searchH3Id" placeholder="valid H3 id" />
           <button type="submit">Find</button>
         </form>
 
         <hr />
-        Current H3 resolution: <b>{{ currentH3Res }}</b>
+        Current H3 resolution: <b id="currentH3Res"></b>
         <hr />
         <div class="options">
           <div>Click an H3 cell to copy its id as:</div>
           <label>
-            <input
-              type="radio"
-              name="formatOptions"
-              :value="false"
-              v-model="useIntegerFormat"
-            />
+            <input type="radio" name="formatOptions" id="formatString" />
             String
           </label>
           <label>
-            <input
-              type="radio"
-              name="formatOptions"
-              :value="true"
-              v-model="useIntegerFormat"
-            />
+            <input type="radio" name="formatOptions" id="formatInteger" />
             Integer
           </label>
         </div>
         <hr />
         <div class="options">
           <label>
-            <input type="checkbox" v-model="showCellIds" />
+            <input type="checkbox" id="showCellIds" />
             Show cell IDs
           </label>
         </div>
         <br />
         <dl class="cell-info">
           <dt>Cell ID (str)</dt>
-          <dd>{{ hoveredCellInfo ? hoveredCellInfo.h3id : "–" }}</dd>
+          <dd id="cellIdStr">–</dd>
           <dt>Cell ID (int)</dt>
-          <dd>{{ hoveredCellInfo ? hoveredCellInfo.h3idInt : "–" }}</dd>
+          <dd id="cellIdInt">–</dd>
           <dt>Average edge length (m)</dt>
-          <dd>{{ hoveredCellInfo ? hoveredCellInfo.averageEdgeLength : "–" }}</dd>
+          <dd id="averageEdgeLength">–</dd>
           <dt>Cell area (m²)</dt>
-          <dd>{{ hoveredCellInfo ? hoveredCellInfo.cellArea : "–" }}</dd>
+          <dd id="cellArea">–</dd>
         </dl>
       </div>
     </div>

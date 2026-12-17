@@ -722,6 +722,8 @@ const getNumericQueryParam = (name, defaultValue) => {
   return Number.isFinite(value) ? value : defaultValue;
 };
 
+const getElement = (id) => document.getElementById(id);
+
 const copyToClipboard = (text) => {
   const dummy = document.createElement("textarea");
   document.body.appendChild(dummy);
@@ -734,203 +736,253 @@ const copyToClipboard = (text) => {
 let map;
 let visibleCells = []; // { h3id, polygons } objects
 
-var app = new Vue({
-  el: "#app",
+/**
+ * Connects the toolbox and the map. After changing any of the fields below, call
+ * refresh() to show the change.
+ */
+const app = {
+  searchH3Id: "",
+  gotoLatLon: "",
+  currentH3Res: undefined,
+  useIntegerFormat: !!queryParams.useIntegerFormat,
+  showCellIds: !!queryParams.showCellIds,
+  hoveredH3Id: null,
+  selectedH3Id: null, // it was clicked or searched
 
-  data: {
-    searchH3Id: undefined,
-    gotoLatLon: undefined,
-    currentH3Res: undefined,
-    useIntegerFormat: !!queryParams.useIntegerFormat,
-    showCellIds: !!queryParams.showCellIds,
-    hoveredH3Id: null,
-    selectedH3Id: null, // it was clicked or searched
+  h3ToInteger: function (h3id) {
+    return BigInt("0x" + h3id).toString();
   },
 
-  computed: {
-    /** What the toolbox shows about the cell under the mouse. */
-    hoveredCellInfo: function () {
-      const h3id = this.hoveredH3Id;
-      if (!h3id) return null;
-      const averageEdgeLength = this.computeAverageEdgeLengthInMeters(
-        h3.cellToBoundary(h3id),
+  integerToH3: function (intStr) {
+    return BigInt(intStr).toString(16);
+  },
+
+  isIntegerFormat: function (str) {
+    return /^\d+$/.test(str);
+  },
+
+  normalizeH3Input: function (input) {
+    if (!input) return input;
+    if (this.isIntegerFormat(input)) {
+      return this.integerToH3(input);
+    }
+    return input;
+  },
+
+  computeAverageEdgeLengthInMeters: function (vertexLocations) {
+    let totalLength = 0;
+    const edgeCount = vertexLocations.length;
+    for (let i = 0; i < edgeCount; i++) {
+      const [fromLat, fromLng] = vertexLocations[i];
+      // wrap around, to include the edge that closes the polygon
+      const [toLat, toLng] = vertexLocations[(i + 1) % edgeCount];
+      const edgeDistance = GeoUtils.getDistanceOnEarthInMeters(
+        fromLat,
+        fromLng,
+        toLat,
+        toLng,
       );
-      return {
+      totalLength += edgeDistance;
+    }
+    return totalLength / edgeCount;
+  },
+
+  refresh: function () {
+    this.updateToolbox();
+    map.scheduleRender();
+  },
+
+  /** Show the current values of the fields in the toolbox. */
+  updateToolbox: function () {
+    getElement("searchH3Id").value = this.searchH3Id;
+    getElement("gotoLatLon").value = this.gotoLatLon;
+    getElement("currentH3Res").textContent = this.currentH3Res;
+    getElement("formatString").checked = !this.useIntegerFormat;
+    getElement("formatInteger").checked = this.useIntegerFormat;
+    getElement("showCellIds").checked = this.showCellIds;
+
+    const info = this.getHoveredCellInfo();
+    getElement("cellIdStr").textContent = info?.h3id ?? "–";
+    getElement("cellIdInt").textContent = info?.h3idInt ?? "–";
+    getElement("averageEdgeLength").textContent =
+      info?.averageEdgeLength ?? "–";
+    getElement("cellArea").textContent = info?.cellArea ?? "–";
+  },
+
+  /** Update the fields when the user changes something in the toolbox. */
+  listenToToolbox: function () {
+    const listen = (id, eventName, handler) =>
+      getElement(id).addEventListener(eventName, handler);
+
+    listen("searchH3Id", "input", (event) => {
+      this.searchH3Id = event.target.value;
+    });
+    listen("gotoLatLon", "input", (event) => {
+      this.gotoLatLon = event.target.value;
+    });
+    listen("find", "submit", (event) => {
+      event.preventDefault(); // it would reload the page
+      this.findH3();
+    });
+    listen("goto", "submit", (event) => {
+      event.preventDefault();
+      this.gotoLocation();
+    });
+    listen("formatString", "change", () => {
+      this.useIntegerFormat = false;
+    });
+    listen("formatInteger", "change", () => {
+      this.useIntegerFormat = true;
+    });
+    listen("showCellIds", "change", (event) => {
+      this.showCellIds = event.target.checked;
+      this.refresh();
+    });
+  },
+
+  /** What the toolbox shows about the cell under the mouse. */
+  getHoveredCellInfo: function () {
+    const h3id = this.hoveredH3Id;
+    if (!h3id) return null;
+    const averageEdgeLength = this.computeAverageEdgeLengthInMeters(
+      h3.cellToBoundary(h3id),
+    );
+    return {
+      h3id,
+      h3idInt: this.h3ToInteger(h3id),
+      averageEdgeLength: averageEdgeLength.toLocaleString(),
+      cellArea: h3.cellArea(h3id, "m2").toLocaleString(),
+    };
+  },
+
+  updateVisibleCells: function () {
+    this.currentH3Res = getH3ResForMapZoom(map.zoom);
+    this.hoveredH3Id = null; // onHover follows, if the mouse is over the map
+    this.updateToolbox(); // the map is about to be drawn anyway
+
+    visibleCells = getCellsInBounds(map.getBounds(), this.currentH3Res).map(
+      (h3id) => ({
         h3id,
-        h3idInt: this.h3ToInteger(h3id),
-        averageEdgeLength: averageEdgeLength.toLocaleString(),
-        cellArea: h3.cellArea(h3id, "m2").toLocaleString(),
-      };
-    },
+        polygons: getCellPolygons(h3id),
+      }),
+    );
   },
 
-  watch: {
-    // these change what is drawn on the map
-    hoveredH3Id: () => map.scheduleRender(),
-    selectedH3Id: () => map.scheduleRender(),
-    showCellIds: () => map.scheduleRender(),
+  drawCells: function () {
+    for (const { polygons } of visibleCells) {
+      for (const polygon of polygons) {
+        map.drawPolygon(polygon, CELL_STYLE);
+      }
+    }
+    // even if it's not one of the visibleCells, as it can have another
+    // resolution
+    if (this.selectedH3Id) {
+      this.drawCell(this.selectedH3Id, SELECTED_CELL_STYLE);
+    }
+    this.drawHighlight();
+    if (!this.showCellIds) return;
+    for (const { h3id, polygons } of visibleCells) {
+      for (const polygon of polygons) {
+        map.drawLabel(h3id, polygon);
+      }
+    }
   },
 
-  methods: {
-    h3ToInteger: function (h3id) {
-      return BigInt("0x" + h3id).toString();
-    },
-
-    integerToH3: function (intStr) {
-      return BigInt(intStr).toString(16);
-    },
-
-    isIntegerFormat: function (str) {
-      return /^\d+$/.test(str);
-    },
-
-    normalizeH3Input: function (input) {
-      if (!input) return input;
-      if (this.isIntegerFormat(input)) {
-        return this.integerToH3(input);
-      }
-      return input;
-    },
-
-    computeAverageEdgeLengthInMeters: function (vertexLocations) {
-      let totalLength = 0;
-      const edgeCount = vertexLocations.length;
-      for (let i = 0; i < edgeCount; i++) {
-        const [fromLat, fromLng] = vertexLocations[i];
-        // wrap around, to include the edge that closes the polygon
-        const [toLat, toLng] = vertexLocations[(i + 1) % edgeCount];
-        const edgeDistance = GeoUtils.getDistanceOnEarthInMeters(
-          fromLat,
-          fromLng,
-          toLat,
-          toLng,
-        );
-        totalLength += edgeDistance;
-      }
-      return totalLength / edgeCount;
-    },
-
-    updateVisibleCells: function () {
-      this.currentH3Res = getH3ResForMapZoom(map.zoom);
-      this.hoveredH3Id = null; // onHover follows, if the mouse is over the map
-
-      visibleCells = getCellsInBounds(map.getBounds(), this.currentH3Res).map(
-        (h3id) => ({
-          h3id,
-          polygons: getCellPolygons(h3id),
-        }),
-      );
-    },
-
-    drawCells: function () {
-      for (const { polygons } of visibleCells) {
-        for (const polygon of polygons) {
-          map.drawPolygon(polygon, CELL_STYLE);
-        }
-      }
-      // even if it's not one of the visibleCells, as it can have another
-      // resolution
-      if (this.selectedH3Id) {
-        this.drawCell(this.selectedH3Id, SELECTED_CELL_STYLE);
-      }
-      this.drawHighlight();
-      if (!this.showCellIds) return;
-      for (const { h3id, polygons } of visibleCells) {
-        for (const polygon of polygons) {
-          map.drawLabel(h3id, polygon);
-        }
-      }
-    },
-
-    drawCell: function (h3id, style) {
-      for (const polygon of getCellPolygons(h3id)) {
-        map.drawPolygon(polygon, style);
-      }
-    },
-
-    /**
-     * The cell under the mouse or, if there is none, the selected one (unless
-     * it has another resolution than the cells on the map).
-     */
-    getHighlightedCell: function () {
-      if (this.hoveredH3Id) return this.hoveredH3Id;
-      const isSelectedOnMap = visibleCells.some(
-        ({ h3id }) => h3id === this.selectedH3Id,
-      );
-      return isSelectedOnMap ? this.selectedH3Id : null;
-    },
-
-    /**
-     * Highlight a cell and the outline of its parent. If the cell is hovered,
-     * also highlight its siblings (the cells with the same parent).
-     */
-    drawHighlight: function () {
-      const highlighted = this.getHighlightedCell();
-      if (!highlighted) return;
-
-      // the selected cell already stands out, by having its own color
-      if (highlighted !== this.selectedH3Id) {
-        this.drawCell(highlighted, HIGHLIGHTED_CELL_STYLE);
-      }
-
-      const resolution = h3.getResolution(highlighted);
-      if (resolution === 0) return; // there is no parent
-
-      const parent = h3.cellToParent(highlighted, resolution - 1);
-      if (this.hoveredH3Id) {
-        for (const sibling of h3.cellToChildren(parent, resolution)) {
-          if (sibling !== highlighted && sibling !== this.selectedH3Id) {
-            this.drawCell(sibling, SIBLING_CELL_STYLE);
-          }
-        }
-      }
-      this.drawCell(parent, PARENT_CELL_STYLE);
-    },
-
-    onMapHover: function (location) {
-      this.hoveredH3Id =
-        location &&
-        h3.latLngToCell(location.lat, location.lng, this.currentH3Res);
-    },
-
-    onMapClick: function (location) {
-      this.onMapHover(location); // touch screens have no hover
-      const { h3id, h3idInt } = this.hoveredCellInfo;
-      this.selectedH3Id = h3id;
-      this.searchH3Id = h3id;
-      copyToClipboard(this.useIntegerFormat ? h3idInt : h3id);
-    },
-
-    gotoLocation: function () {
-      const [lat, lon] = (this.gotoLatLon || "").split(",").map(Number);
-      if (
-        Number.isFinite(lat) &&
-        Number.isFinite(lon) &&
-        lat <= 90 &&
-        lat >= -90 &&
-        lon <= 180 &&
-        lon >= -180
-      ) {
-        map.setView({ lat, lng: lon });
-      }
-    },
-
-    findH3: function () {
-      const normalizedId = this.normalizeH3Input(this.searchH3Id);
-      if (!h3.isValidCell(normalizedId)) {
-        return;
-      }
-      this.searchH3Id = normalizedId;
-      this.selectedH3Id = normalizedId;
-
-      const [lat, lng] = h3.cellToLatLng(normalizedId);
-      const zoom = H3_RES_TO_ZOOM_CORRESPONDENCE[h3.getResolution(normalizedId)];
-      map.setView({ lat, lng, zoom });
-    },
+  drawCell: function (h3id, style) {
+    for (const polygon of getCellPolygons(h3id)) {
+      map.drawPolygon(polygon, style);
+    }
   },
 
-  mounted() {
-    map = new MapView(document.getElementById("mapid"), {
+  /**
+   * The cell under the mouse or, if there is none, the selected one (unless
+   * it has another resolution than the cells on the map).
+   */
+  getHighlightedCell: function () {
+    if (this.hoveredH3Id) return this.hoveredH3Id;
+    const isSelectedOnMap = visibleCells.some(
+      ({ h3id }) => h3id === this.selectedH3Id,
+    );
+    return isSelectedOnMap ? this.selectedH3Id : null;
+  },
+
+  /**
+   * Highlight a cell and the outline of its parent. If the cell is hovered,
+   * also highlight its siblings (the cells with the same parent).
+   */
+  drawHighlight: function () {
+    const highlighted = this.getHighlightedCell();
+    if (!highlighted) return;
+
+    // the selected cell already stands out, by having its own color
+    if (highlighted !== this.selectedH3Id) {
+      this.drawCell(highlighted, HIGHLIGHTED_CELL_STYLE);
+    }
+
+    const resolution = h3.getResolution(highlighted);
+    if (resolution === 0) return; // there is no parent
+
+    const parent = h3.cellToParent(highlighted, resolution - 1);
+    if (this.hoveredH3Id) {
+      for (const sibling of h3.cellToChildren(parent, resolution)) {
+        if (sibling !== highlighted && sibling !== this.selectedH3Id) {
+          this.drawCell(sibling, SIBLING_CELL_STYLE);
+        }
+      }
+    }
+    this.drawCell(parent, PARENT_CELL_STYLE);
+  },
+
+  onMapHover: function (location) {
+    const h3id = location
+      ? h3.latLngToCell(location.lat, location.lng, this.currentH3Res)
+      : null;
+    if (h3id === this.hoveredH3Id) return;
+    this.hoveredH3Id = h3id;
+    this.refresh();
+  },
+
+  onMapClick: function (location) {
+    this.onMapHover(location); // touch screens have no hover
+    const { h3id, h3idInt } = this.getHoveredCellInfo();
+    this.selectedH3Id = h3id;
+    this.searchH3Id = h3id;
+    this.refresh();
+    copyToClipboard(this.useIntegerFormat ? h3idInt : h3id);
+  },
+
+  gotoLocation: function () {
+    const [lat, lon] = (this.gotoLatLon || "").split(",").map(Number);
+    if (
+      Number.isFinite(lat) &&
+      Number.isFinite(lon) &&
+      lat <= 90 &&
+      lat >= -90 &&
+      lon <= 180 &&
+      lon >= -180
+    ) {
+      map.setView({ lat, lng: lon });
+    }
+  },
+
+  findH3: function () {
+    const normalizedId = this.normalizeH3Input(this.searchH3Id);
+    if (!h3.isValidCell(normalizedId)) {
+      return;
+    }
+    this.searchH3Id = normalizedId;
+    this.selectedH3Id = normalizedId;
+    this.refresh();
+
+    const [lat, lng] = h3.cellToLatLng(normalizedId);
+    const zoom = H3_RES_TO_ZOOM_CORRESPONDENCE[h3.getResolution(normalizedId)];
+    map.setView({ lat, lng, zoom });
+  },
+
+  start: function () {
+    this.listenToToolbox();
+
+    map = new MapView(getElement("mapid"), {
       tileUrl: (z, x, y) => `https://tile.openstreetmap.org/${z}/${x}/${y}.png`,
       attribution:
         '&copy; <a href="https://openstreetmap.org/copyright">OpenStreetMap contributors</a>',
@@ -938,10 +990,10 @@ var app = new Vue({
       maxZoom: MAX_ZOOM,
       maxTileZoom: 19,
     });
-    map.onViewChange = this.updateVisibleCells;
-    map.onDraw = this.drawCells;
-    map.onHover = this.onMapHover;
-    map.onClick = this.onMapClick;
+    map.onViewChange = () => this.updateVisibleCells();
+    map.onDraw = () => this.drawCells();
+    map.onHover = (location) => this.onMapHover(location);
+    map.onClick = (location) => this.onMapClick(location);
 
     map.setView({
       lat: getNumericQueryParam("lat", 0),
@@ -954,4 +1006,6 @@ var app = new Vue({
       this.findH3();
     }
   },
-});
+};
+
+app.start();
