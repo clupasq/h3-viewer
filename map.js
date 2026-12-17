@@ -242,7 +242,7 @@ var app = new Vue({
 
       let bounds = undefined;
 
-      for ([lat, lng] of h3Boundary) {
+      for (const [lat, lng] of h3Boundary) {
         if (bounds === undefined) {
           bounds = new L.LatLngBounds([lat, lng], [lat, lng]);
         } else {
@@ -274,7 +274,6 @@ var app = new Vue({
         attribution:
           '&copy; <a href="https://openstreetmap.org/copyright">OpenStreetMap contributors</a>',
       }).addTo(map);
-      pointsLayer = L.layerGroup([]).addTo(map);
 
       const initialLat = queryParams.lat ?? 0;
       const initialLng = queryParams.lng ?? 0;
@@ -284,7 +283,6 @@ var app = new Vue({
       map.on("moveend", this.updateMapDisplay);
 
       const { h3 } = queryParams;
-      console.log(h3);
       if (h3) {
         this.searchH3Id = h3;
         window.setTimeout(() => this.findH3(), 50);
