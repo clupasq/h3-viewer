@@ -606,18 +606,20 @@ const MAX_ZOOM = 24;
 const getH3ResForMapZoom = (mapZoom) =>
   ZOOM_TO_H3_RES_CORRESPONDENCE[Math.round(mapZoom)];
 
-const CELL_STYLE = {
-  fillColor: "rgba(51, 136, 255, 0.2)",
-  strokeColor: "#3388ff",
-};
+const CELL_STYLE = { strokeColor: "#3388ff", lineWidth: 2 };
 // these are drawn on top of the regular cells
 const SELECTED_CELL_STYLE = {
   fillColor: "rgba(255, 214, 0, 0.3)",
   strokeColor: "#ffd600",
+  lineWidth: 2,
 };
-const HIGHLIGHTED_CELL_STYLE = { fillColor: "rgba(51, 136, 255, 0.4)" };
-const SIBLING_CELL_STYLE = { fillColor: "rgba(51, 136, 255, 0.15)" };
-const PARENT_CELL_STYLE = { strokeColor: "#ffd600", lineDash: [8, 6] };
+const HIGHLIGHTED_CELL_STYLE = { fillColor: "rgba(51, 136, 255, 0.5)" };
+const SIBLING_CELL_STYLE = { fillColor: "rgba(51, 136, 255, 0.3)" };
+const PARENT_CELL_STYLE = {
+  strokeColor: "rgba(51, 136, 255, 0.4)",
+  lineWidth: 3,
+  lineDash: [8, 6],
+};
 
 /**
  * Return the ids of all the cells that are at least partially within bounds.
@@ -821,20 +823,17 @@ var app = new Vue({
     },
 
     drawCells: function () {
-      // thinner lines when zoomed out, otherwise they cover most of the world
-      const lineWidth = map.zoom < 3 ? 1 : 3;
-
       for (const { polygons } of visibleCells) {
         for (const polygon of polygons) {
-          map.drawPolygon(polygon, { ...CELL_STYLE, lineWidth });
+          map.drawPolygon(polygon, CELL_STYLE);
         }
       }
       // even if it's not one of the visibleCells, as it can have another
       // resolution
       if (this.selectedH3Id) {
-        this.drawCell(this.selectedH3Id, { ...SELECTED_CELL_STYLE, lineWidth });
+        this.drawCell(this.selectedH3Id, SELECTED_CELL_STYLE);
       }
-      this.drawHighlight(lineWidth);
+      this.drawHighlight();
       if (!this.showCellIds) return;
       for (const { h3id, polygons } of visibleCells) {
         for (const polygon of polygons) {
@@ -862,10 +861,10 @@ var app = new Vue({
     },
 
     /**
-     * Highlight a cell, its siblings (the cells with the same parent) and the
-     * outline of their parent.
+     * Highlight a cell and the outline of its parent. If the cell is hovered,
+     * also highlight its siblings (the cells with the same parent).
      */
-    drawHighlight: function (lineWidth) {
+    drawHighlight: function () {
       const highlighted = this.getHighlightedCell();
       if (!highlighted) return;
 
@@ -878,12 +877,14 @@ var app = new Vue({
       if (resolution === 0) return; // there is no parent
 
       const parent = h3.cellToParent(highlighted, resolution - 1);
-      for (const sibling of h3.cellToChildren(parent, resolution)) {
-        if (sibling !== highlighted && sibling !== this.selectedH3Id) {
-          this.drawCell(sibling, SIBLING_CELL_STYLE);
+      if (this.hoveredH3Id) {
+        for (const sibling of h3.cellToChildren(parent, resolution)) {
+          if (sibling !== highlighted && sibling !== this.selectedH3Id) {
+            this.drawCell(sibling, SIBLING_CELL_STYLE);
+          }
         }
       }
-      this.drawCell(parent, { ...PARENT_CELL_STYLE, lineWidth });
+      this.drawCell(parent, PARENT_CELL_STYLE);
     },
 
     onMapHover: function (location) {
