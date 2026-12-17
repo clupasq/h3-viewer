@@ -20,6 +20,7 @@ const GeoUtils = {
 };
 
 const ZOOM_TO_H3_RES_CORRESPONDENCE = {
+  4: 0,
   5: 1,
   6: 2,
   7: 3,
@@ -132,10 +133,11 @@ var app = new Vue({
 
     computeAverageEdgeLengthInMeters: function (vertexLocations) {
       let totalLength = 0;
-      let edgeCount = 0;
-      for (let i = 1; i < vertexLocations.length; i++) {
-        const [fromLat, fromLng] = vertexLocations[i - 1];
-        const [toLat, toLng] = vertexLocations[i];
+      const edgeCount = vertexLocations.length;
+      for (let i = 0; i < edgeCount; i++) {
+        const [fromLat, fromLng] = vertexLocations[i];
+        // wrap around, to include the edge that closes the polygon
+        const [toLat, toLng] = vertexLocations[(i + 1) % edgeCount];
         const edgeDistance = GeoUtils.getDistanceOnEarthInMeters(
           fromLat,
           fromLng,
@@ -143,7 +145,6 @@ var app = new Vue({
           toLng,
         );
         totalLength += edgeDistance;
-        edgeCount++;
       }
       return totalLength / edgeCount;
     },
@@ -279,7 +280,7 @@ var app = new Vue({
       const initialLng = queryParams.lng ?? 0;
       const initialZoom = queryParams.zoom ?? 5;
       map.setView([initialLat, initialLng], initialZoom);
-      map.on("zoomend", this.updateMapDisplay);
+      // Leaflet also fires "moveend" after zooming
       map.on("moveend", this.updateMapDisplay);
 
       const { h3 } = queryParams;
