@@ -37,16 +37,6 @@
     <div id="app" class="fillScreen" v-cloak>
       <div id="mapid" class="fillScreen"></div>
 
-      <div v-if="tooltip" class="cell-tooltip" :style="tooltip.style">
-        Cell ID (str): <b>{{ tooltip.h3id }}</b>
-        <br />
-        Cell ID (int): <b>{{ tooltip.h3idInt }}</b>
-        <br />
-        Average edge length (m): <b>{{ tooltip.averageEdgeLength }}</b>
-        <br />
-        Cell area (m²): <b>{{ tooltip.cellArea }}</b>
-      </div>
-
       <div class="toolbox">
         <form id="goto" v-on:submit.prevent="gotoLocation">
           <div class="input-group has-validation">
@@ -112,6 +102,29 @@
             </div>
           </div>
         </div>
+        <hr />
+        <div class="form-check">
+          <input
+            class="form-check-input"
+            type="checkbox"
+            id="showCellIds"
+            v-model="showCellIds"
+          />
+          <label class="form-check-label" for="showCellIds"
+            ><small class="text-muted">Show cell IDs</small></label
+          >
+        </div>
+        <br />
+        <dl class="cell-info">
+          <dt>Cell ID (str)</dt>
+          <dd>{{ hoveredCellInfo ? hoveredCellInfo.h3id : "–" }}</dd>
+          <dt>Cell ID (int)</dt>
+          <dd>{{ hoveredCellInfo ? hoveredCellInfo.h3idInt : "–" }}</dd>
+          <dt>Average edge length (m)</dt>
+          <dd>{{ hoveredCellInfo ? hoveredCellInfo.averageEdgeLength : "–" }}</dd>
+          <dt>Cell area (m²)</dt>
+          <dd>{{ hoveredCellInfo ? hoveredCellInfo.cellArea : "–" }}</dd>
+        </dl>
       </div>
     </div>
   </body>

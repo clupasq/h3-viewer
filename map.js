@@ -95,7 +95,8 @@ class TileCache {
  * - onViewChange():              the visible area changed; called before drawing
  * - onDraw():                    time to call drawPolygon() and drawLabel()
  * - onClick({ lat, lng, x, y }): the map was clicked or tapped
- * - onHover({ lat, lng, x, y }): the mouse moved; called with null when it left
+ * - onHover({ lat, lng, x, y }): the mouse is over another location, because
+ *                                it moved or the map did; null when it left
  *
  * The world is shown only once. When zoomed out so far that there's space around
  * it, that space stays empty and doesn't react to clicking or hovering.
@@ -124,6 +125,7 @@ class MapView {
     this.lat = 0;
     this.lng = 0;
     this.zoom = minZoom;
+    this.mousePosition = null; // null when the mouse isn't over the map
 
     this.onViewChange = () => {};
     this.onDraw = () => {};
@@ -286,6 +288,7 @@ class MapView {
       this.viewChanged = false;
       this.origin = this.getOrigin();
       this.onViewChange();
+      if (this.mousePosition) this.onHover(this.locate(this.mousePosition));
     }
     this.context.setTransform(this.pixelRatio, 0, 0, this.pixelRatio, 0, 0);
     this.context.clearRect(0, 0, this.width, this.height);
@@ -460,9 +463,12 @@ class MapView {
 
     this.canvas.addEventListener("pointermove", (event) => {
       const position = this.getPosition(event);
+      const isMouse = event.pointerType === "mouse";
+      if (isMouse) this.mousePosition = position;
+
       const previous = pressed.get(event.pointerId);
       if (!previous) {
-        if (event.pointerType === "mouse") this.onHover(this.locate(position));
+        if (isMouse) this.onHover(this.locate(position));
         return;
       }
 
@@ -493,7 +499,9 @@ class MapView {
     this.canvas.addEventListener("pointercancel", release);
 
     this.canvas.addEventListener("pointerleave", (event) => {
-      if (event.pointerType === "mouse") this.onHover(null);
+      if (event.pointerType !== "mouse") return;
+      this.mousePosition = null;
+      this.onHover(null);
     });
 
     // Browsers send a click after dragging too, so isDragging is only reset by
@@ -602,11 +610,11 @@ const CELL_STYLE = {
   fillColor: "rgba(51, 136, 255, 0.2)",
   strokeColor: "#3388ff",
 };
-const SELECTED_CELL_STYLE = {
-  ...CELL_STYLE,
-  fillColor: "rgba(255, 165, 0, 0.2)",
-};
 // these are drawn on top of the regular cells
+const SELECTED_CELL_STYLE = {
+  fillColor: "rgba(255, 214, 0, 0.3)",
+  strokeColor: "#ffd600",
+};
 const HIGHLIGHTED_CELL_STYLE = { fillColor: "rgba(51, 136, 255, 0.4)" };
 const SIBLING_CELL_STYLE = { fillColor: "rgba(51, 136, 255, 0.15)" };
 const PARENT_CELL_STYLE = { strokeColor: "#ffd600", lineDash: [8, 6] };
@@ -732,14 +740,33 @@ var app = new Vue({
     gotoLatLon: undefined,
     currentH3Res: undefined,
     useIntegerFormat: !!queryParams.useIntegerFormat,
-    tooltip: null,
+    showCellIds: false,
+    hoveredH3Id: null,
+    selectedH3Id: null, // it was clicked or searched
   },
 
-  computed: {},
+  computed: {
+    /** What the toolbox shows about the cell under the mouse. */
+    hoveredCellInfo: function () {
+      const h3id = this.hoveredH3Id;
+      if (!h3id) return null;
+      const averageEdgeLength = this.computeAverageEdgeLengthInMeters(
+        h3.cellToBoundary(h3id),
+      );
+      return {
+        h3id,
+        h3idInt: this.h3ToInteger(h3id),
+        averageEdgeLength: averageEdgeLength.toLocaleString(),
+        cellArea: h3.cellArea(h3id, "m2").toLocaleString(),
+      };
+    },
+  },
 
   watch: {
-    // another cell is highlighted now
-    "tooltip.h3id": () => map.scheduleRender(),
+    // these change what is drawn on the map
+    hoveredH3Id: () => map.scheduleRender(),
+    selectedH3Id: () => map.scheduleRender(),
+    showCellIds: () => map.scheduleRender(),
   },
 
   methods: {
@@ -783,7 +810,7 @@ var app = new Vue({
 
     updateVisibleCells: function () {
       this.currentH3Res = getH3ResForMapZoom(map.zoom);
-      this.tooltip = null; // there may be another cell under the mouse now
+      this.hoveredH3Id = null; // onHover follows, if the mouse is over the map
 
       visibleCells = getCellsInBounds(map.getBounds(), this.currentH3Res).map(
         (h3id) => ({
@@ -797,14 +824,18 @@ var app = new Vue({
       // thinner lines when zoomed out, otherwise they cover most of the world
       const lineWidth = map.zoom < 3 ? 1 : 3;
 
-      for (const { h3id, polygons } of visibleCells) {
-        const isSelected = h3id === this.searchH3Id;
-        const style = isSelected ? SELECTED_CELL_STYLE : CELL_STYLE;
+      for (const { polygons } of visibleCells) {
         for (const polygon of polygons) {
-          map.drawPolygon(polygon, { ...style, lineWidth });
+          map.drawPolygon(polygon, { ...CELL_STYLE, lineWidth });
         }
       }
+      // even if it's not one of the visibleCells, as it can have another
+      // resolution
+      if (this.selectedH3Id) {
+        this.drawCell(this.selectedH3Id, { ...SELECTED_CELL_STYLE, lineWidth });
+      }
       this.drawHighlight(lineWidth);
+      if (!this.showCellIds) return;
       for (const { h3id, polygons } of visibleCells) {
         for (const polygon of polygons) {
           map.drawLabel(h3id, polygon);
@@ -812,12 +843,22 @@ var app = new Vue({
       }
     },
 
+    drawCell: function (h3id, style) {
+      for (const polygon of getCellPolygons(h3id)) {
+        map.drawPolygon(polygon, style);
+      }
+    },
+
     /**
-     * The cell under the mouse or, if there is none, the one that was searched.
+     * The cell under the mouse or, if there is none, the selected one (unless
+     * it has another resolution than the cells on the map).
      */
     getHighlightedCell: function () {
-      if (this.tooltip) return this.tooltip.h3id;
-      return visibleCells.find(({ h3id }) => h3id === this.searchH3Id)?.h3id;
+      if (this.hoveredH3Id) return this.hoveredH3Id;
+      const isSelectedOnMap = visibleCells.some(
+        ({ h3id }) => h3id === this.selectedH3Id,
+      );
+      return isSelectedOnMap ? this.selectedH3Id : null;
     },
 
     /**
@@ -828,15 +869,9 @@ var app = new Vue({
       const highlighted = this.getHighlightedCell();
       if (!highlighted) return;
 
-      const draw = (h3id, style) => {
-        for (const polygon of getCellPolygons(h3id)) {
-          map.drawPolygon(polygon, style);
-        }
-      };
-
-      // the searched cell already stands out, by having its own color
-      if (highlighted !== this.searchH3Id) {
-        draw(highlighted, HIGHLIGHTED_CELL_STYLE);
+      // the selected cell already stands out, by having its own color
+      if (highlighted !== this.selectedH3Id) {
+        this.drawCell(highlighted, HIGHLIGHTED_CELL_STYLE);
       }
 
       const resolution = h3.getResolution(highlighted);
@@ -844,50 +879,24 @@ var app = new Vue({
 
       const parent = h3.cellToParent(highlighted, resolution - 1);
       for (const sibling of h3.cellToChildren(parent, resolution)) {
-        if (sibling !== highlighted && sibling !== this.searchH3Id) {
-          draw(sibling, SIBLING_CELL_STYLE);
+        if (sibling !== highlighted && sibling !== this.selectedH3Id) {
+          this.drawCell(sibling, SIBLING_CELL_STYLE);
         }
       }
-      draw(parent, { ...PARENT_CELL_STYLE, lineWidth });
-    },
-
-    showTooltip: function ({ lat, lng, x, y }) {
-      const h3id = h3.latLngToCell(lat, lng, this.currentH3Res);
-      const averageEdgeLength = this.computeAverageEdgeLengthInMeters(
-        h3.cellToBoundary(h3id),
-      );
-
-      // place it next to the mouse, on the side that has more space
-      const gap = 12;
-      const translateX =
-        x > map.width / 2 ? `calc(-100% - ${gap}px)` : `${gap}px`;
-      const translateY =
-        y > map.height / 2 ? `calc(-100% - ${gap}px)` : `${gap}px`;
-
-      this.tooltip = {
-        h3id,
-        h3idInt: this.h3ToInteger(h3id),
-        averageEdgeLength: averageEdgeLength.toLocaleString(),
-        cellArea: h3.cellArea(h3id, "m2").toLocaleString(),
-        style: {
-          left: `${x}px`,
-          top: `${y}px`,
-          transform: `translate(${translateX}, ${translateY})`,
-        },
-      };
+      this.drawCell(parent, { ...PARENT_CELL_STYLE, lineWidth });
     },
 
     onMapHover: function (location) {
-      if (location) {
-        this.showTooltip(location);
-      } else {
-        this.tooltip = null;
-      }
+      this.hoveredH3Id =
+        location &&
+        h3.latLngToCell(location.lat, location.lng, this.currentH3Res);
     },
 
     onMapClick: function (location) {
-      this.showTooltip(location); // touch screens have no hover
-      const { h3id, h3idInt } = this.tooltip;
+      this.onMapHover(location); // touch screens have no hover
+      const { h3id, h3idInt } = this.hoveredCellInfo;
+      this.selectedH3Id = h3id;
+      this.searchH3Id = h3id;
       copyToClipboard(this.useIntegerFormat ? h3idInt : h3id);
     },
 
@@ -911,6 +920,7 @@ var app = new Vue({
         return;
       }
       this.searchH3Id = normalizedId;
+      this.selectedH3Id = normalizedId;
 
       const [lat, lng] = h3.cellToLatLng(normalizedId);
       const zoom = H3_RES_TO_ZOOM_CORRESPONDENCE[h3.getResolution(normalizedId)];

@@ -18,6 +18,8 @@ html, body {
     opacity: 0.85;
     z-index: 1000;
     padding: 16px;
+    max-height: calc(100% - 32px);
+    overflow-y: auto;
 }
 
 [v-cloak] {
@@ -79,15 +81,17 @@ html, body {
     font-size: 11px;
 }
 
-.cell-tooltip {
-    position: fixed;
-    z-index: 999;
-    padding: 6px;
-    border: 1px solid #fff;
-    border-radius: 3px;
-    background-color: #fff;
-    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.4);
+.cell-info {
+    margin: 0;
     font-size: 12px;
-    white-space: nowrap;
-    pointer-events: none;
+}
+
+.cell-info dt {
+    font-weight: normal;
+    color: #6c757d;
+}
+
+.cell-info dd {
+    margin: 0 0 4px;
+    font-weight: bold;
 }
