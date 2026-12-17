@@ -1,4 +1,4 @@
-let map, hexLayer;
+const clamp = (value, min, max) => Math.min(Math.max(value, min), max);
 
 const GeoUtils = {
   EARTH_RADIUS_METERS: 6371000,
@@ -18,6 +18,499 @@ const GeoUtils = {
     );
   },
 };
+
+/**
+ * The Web Mercator projection. Converts between lat/lng and "world pixels":
+ * positions on a square image of the whole world, at a given zoom level.
+ */
+const WebMercator = {
+  TILE_SIZE: 256,
+  MAX_LATITUDE: 85.0511287798, // the latitude at which the world is a square
+
+  worldSize: (zoom) => WebMercator.TILE_SIZE * 2 ** zoom,
+
+  project: (lat, lng, zoom) => {
+    const worldSize = WebMercator.worldSize(zoom);
+    const latRad = GeoUtils.degreesToRadians(
+      clamp(lat, -WebMercator.MAX_LATITUDE, WebMercator.MAX_LATITUDE),
+    );
+    return {
+      x: (lng / 360 + 0.5) * worldSize,
+      y: (0.5 - Math.asinh(Math.tan(latRad)) / (2 * Math.PI)) * worldSize,
+    };
+  },
+
+  unproject: (x, y, zoom) => {
+    const worldSize = WebMercator.worldSize(zoom);
+    const latRad = Math.atan(Math.sinh(2 * Math.PI * (0.5 - y / worldSize)));
+    return {
+      lat: GeoUtils.radiansToDegrees(latRad),
+      lng: (x / worldSize - 0.5) * 360,
+    };
+  },
+};
+
+/**
+ * Downloads map tiles and keeps the most recently used ones in memory.
+ */
+class TileCache {
+  static MAX_TILES = 500;
+
+  constructor(tileUrl, onTileLoaded) {
+    this.tileUrl = tileUrl;
+    this.onTileLoaded = onTileLoaded;
+    this.images = new Map(); // ordered from least to most recently used
+  }
+
+  /** Start downloading a tile, unless that was already done. */
+  request(z, x, y) {
+    const key = `${z}/${x}/${y}`;
+    let image = this.images.get(key);
+    if (image) {
+      this.images.delete(key); // it's added back below, as the most recent
+    } else {
+      image = new Image();
+      image.onload = this.onTileLoaded;
+      image.src = this.tileUrl(z, x, y);
+    }
+    this.images.set(key, image);
+
+    if (this.images.size > TileCache.MAX_TILES) {
+      const leastRecentlyUsed = this.images.keys().next().value;
+      this.images.delete(leastRecentlyUsed);
+    }
+  }
+
+  /** Return the image of a tile, or undefined if it's not available (yet). */
+  getLoaded(z, x, y) {
+    const image = this.images.get(`${z}/${x}/${y}`);
+    return image?.complete && image.naturalWidth > 0 ? image : undefined;
+  }
+}
+
+/**
+ * An interactive map, drawn on a canvas. It knows nothing about H3: it shows
+ * the tiles, handles user input, and lets its owner draw on top, by assigning:
+ *
+ * - onViewChange():              the visible area changed; called before drawing
+ * - onDraw():                    time to call drawPolygon() and drawLabel()
+ * - onClick({ lat, lng, x, y }): the map was clicked or tapped
+ * - onHover({ lat, lng, x, y }): the mouse moved; called with null when it left
+ *
+ * x and y are always in pixels, relative to the top-left corner of the map.
+ */
+class MapView {
+  static DRAG_THRESHOLD_PX = 4;
+  static KEYBOARD_PAN_PX = 80;
+  static WHEEL_PX_PER_ZOOM_LEVEL = 300;
+  static TRACKPAD_PINCH_PX_PER_ZOOM_LEVEL = 60;
+  static WHEEL_PX_PER_LINE = 33;
+  static MAX_LABEL_FONT_PX = 16;
+  static MIN_LABEL_FONT_PX = 7;
+
+  constructor(
+    container,
+    { tileUrl, attribution, minZoom, maxZoom, maxTileZoom },
+  ) {
+    this.container = container;
+    this.minZoom = minZoom;
+    this.maxZoom = maxZoom;
+    this.maxTileZoom = maxTileZoom;
+    this.tiles = new TileCache(tileUrl, () => this.scheduleRender());
+
+    this.lat = 0;
+    this.lng = 0;
+    this.zoom = minZoom;
+
+    this.onViewChange = () => {};
+    this.onDraw = () => {};
+    this.onClick = () => {};
+    this.onHover = () => {};
+
+    this.createElements(attribution);
+    this.listenToPointer();
+    this.listenToWheel();
+    this.listenToKeyboard();
+
+    this.resize();
+    new ResizeObserver(() => {
+      this.resize();
+      this.render(); // right away, because resizing has cleared the canvas
+    }).observe(container);
+  }
+
+  // ---------- Setup ----------
+
+  createElements(attribution) {
+    this.container.classList.add("map");
+
+    this.canvas = document.createElement("canvas");
+    this.canvas.tabIndex = 0; // allow keyboard focus
+    this.canvas.setAttribute("aria-label", "Map");
+    this.context = this.canvas.getContext("2d");
+
+    const zoomButtons = document.createElement("div");
+    zoomButtons.className = "map-zoom";
+    zoomButtons.append(
+      this.createZoomButton("+", "Zoom in", 1),
+      this.createZoomButton("\u2212", "Zoom out", -1),
+    );
+
+    const attributionElement = document.createElement("div");
+    attributionElement.className = "map-attribution";
+    attributionElement.innerHTML = attribution;
+
+    this.container.append(this.canvas, zoomButtons, attributionElement);
+  }
+
+  createZoomButton(text, title, levels) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.textContent = text;
+    button.title = title;
+    button.setAttribute("aria-label", title);
+    button.addEventListener("click", () => this.stepZoom(levels));
+    return button;
+  }
+
+  resize() {
+    const pixelRatio = window.devicePixelRatio || 1;
+    this.width = this.container.clientWidth;
+    this.height = this.container.clientHeight;
+    this.canvas.width = Math.round(this.width * pixelRatio);
+    this.canvas.height = Math.round(this.height * pixelRatio);
+    this.pixelRatio = pixelRatio;
+    this.setView({}); // the same view might not fit in the new size
+  }
+
+  // ---------- View ----------
+
+  /** Move the map. Whatever is left out (lat, lng or zoom) doesn't change. */
+  setView({ lat = this.lat, lng = this.lng, zoom = this.zoom }) {
+    this.zoom = clamp(zoom, this.minZoom, this.maxZoom);
+
+    // don't allow panning past the edges of the world
+    const worldSize = WebMercator.worldSize(this.zoom);
+    const keepInside = (center, viewSize) =>
+      viewSize >= worldSize
+        ? worldSize / 2
+        : clamp(center, viewSize / 2, worldSize - viewSize / 2);
+    const center = WebMercator.project(lat, lng, this.zoom);
+    const allowedCenter = WebMercator.unproject(
+      keepInside(center.x, this.width),
+      keepInside(center.y, this.height),
+      this.zoom,
+    );
+    this.lat = allowedCenter.lat;
+    this.lng = allowedCenter.lng;
+
+    this.viewChanged = true;
+    this.scheduleRender();
+  }
+
+  /**
+   * Pan and/or zoom, such that the location currently at the `from` position
+   * ends up at the `to` position. All user input goes through here.
+   */
+  moveView(from, to, zoomDelta = 0) {
+    const zoom = clamp(this.zoom + zoomDelta, this.minZoom, this.maxZoom);
+    const { lat, lng } = this.toLatLng(from);
+    const target = WebMercator.project(lat, lng, zoom);
+    const center = WebMercator.unproject(
+      target.x - to.x + this.width / 2,
+      target.y - to.y + this.height / 2,
+      zoom,
+    );
+    this.setView({ ...center, zoom });
+  }
+
+  /** Go to the next or previous whole zoom level, keeping `position` fixed. */
+  stepZoom(levels, position = { x: this.width / 2, y: this.height / 2 }) {
+    const newZoom = Math.round(this.zoom) + levels;
+    this.moveView(position, position, newZoom - this.zoom);
+  }
+
+  getBounds() {
+    const topLeft = this.toLatLng({ x: 0, y: 0 });
+    const bottomRight = this.toLatLng({ x: this.width, y: this.height });
+    return {
+      north: topLeft.lat,
+      west: topLeft.lng,
+      south: bottomRight.lat,
+      east: bottomRight.lng,
+    };
+  }
+
+  /** The world pixel shown in the top-left corner of the map. */
+  getOrigin() {
+    const center = WebMercator.project(this.lat, this.lng, this.zoom);
+    return { x: center.x - this.width / 2, y: center.y - this.height / 2 };
+  }
+
+  toLatLng({ x, y }) {
+    const origin = this.getOrigin();
+    return WebMercator.unproject(origin.x + x, origin.y + y, this.zoom);
+  }
+
+  // ---------- Drawing ----------
+
+  /** Draw on the next frame, no matter how many times this gets called. */
+  scheduleRender() {
+    if (this.renderScheduled) return;
+    this.renderScheduled = true;
+    requestAnimationFrame(() => {
+      this.renderScheduled = false;
+      this.render();
+    });
+  }
+
+  render() {
+    if (this.viewChanged) {
+      this.viewChanged = false;
+      this.origin = this.getOrigin();
+      this.onViewChange();
+    }
+    this.context.setTransform(this.pixelRatio, 0, 0, this.pixelRatio, 0, 0);
+    this.context.clearRect(0, 0, this.width, this.height);
+    this.drawTiles();
+    this.onDraw();
+  }
+
+  drawTiles() {
+    const tileZoom = Math.min(Math.round(this.zoom), this.maxTileZoom);
+    const tileSize = WebMercator.TILE_SIZE * 2 ** (this.zoom - tileZoom);
+    const lastTile = 2 ** tileZoom - 1;
+    const { x: left, y: top } = this.origin;
+
+    const fromX = Math.max(Math.floor(left / tileSize), 0);
+    const fromY = Math.max(Math.floor(top / tileSize), 0);
+    const toX = Math.min(Math.floor((left + this.width) / tileSize), lastTile);
+    const toY = Math.min(Math.floor((top + this.height) / tileSize), lastTile);
+
+    for (let x = fromX; x <= toX; x++) {
+      for (let y = fromY; y <= toY; y++) {
+        this.tiles.request(tileZoom, x, y);
+        // round the edges, not the size, so there are no gaps between tiles
+        this.drawTile(tileZoom, x, y, {
+          left: Math.round(x * tileSize - left),
+          top: Math.round(y * tileSize - top),
+          right: Math.round((x + 1) * tileSize - left),
+          bottom: Math.round((y + 1) * tileSize - top),
+        });
+      }
+    }
+  }
+
+  /**
+   * Draw a tile or, until it's loaded, the matching part of a tile from a lower
+   * zoom level.
+   */
+  drawTile(z, x, y, { left, top, right, bottom }) {
+    for (let levelsUp = 0; levelsUp <= z; levelsUp++) {
+      const scale = 2 ** levelsUp;
+      const image = this.tiles.getLoaded(
+        z - levelsUp,
+        Math.floor(x / scale),
+        Math.floor(y / scale),
+      );
+      if (image) {
+        const sourceSize = WebMercator.TILE_SIZE / scale;
+        this.context.drawImage(
+          image,
+          (x % scale) * sourceSize,
+          (y % scale) * sourceSize,
+          sourceSize,
+          sourceSize,
+          left,
+          top,
+          right - left,
+          bottom - top,
+        );
+        return;
+      }
+    }
+  }
+
+  /** Convert [lat, lng] pairs to positions on the canvas. */
+  toPositions(latLngs) {
+    return latLngs.map(([lat, lng]) => {
+      const { x, y } = WebMercator.project(lat, lng, this.zoom);
+      return { x: x - this.origin.x, y: y - this.origin.y };
+    });
+  }
+
+  /** Draw a polygon, given as a list of [lat, lng] pairs. */
+  drawPolygon(latLngs, { fillColor, strokeColor, lineWidth }) {
+    this.context.beginPath();
+    for (const { x, y } of this.toPositions(latLngs)) {
+      this.context.lineTo(x, y);
+    }
+    this.context.closePath();
+    this.context.fillStyle = fillColor;
+    this.context.fill();
+    this.context.strokeStyle = strokeColor;
+    this.context.lineWidth = lineWidth;
+    this.context.lineJoin = "round";
+    this.context.stroke();
+  }
+
+  /**
+   * Draw a text in the middle of a polygon, sized to fit inside. Nothing is
+   * drawn if the text would be too small to read.
+   */
+  drawLabel(text, latLngs) {
+    const positions = this.toPositions(latLngs);
+    const xs = positions.map(({ x }) => x);
+    const ys = positions.map(({ y }) => y);
+    const [left, right] = [Math.min(...xs), Math.max(...xs)];
+    const [top, bottom] = [Math.min(...ys), Math.max(...ys)];
+
+    const averageCharWidth = 0.6; // relative to the font size
+    const fontSize = Math.min(
+      ((right - left) * 0.8) / (text.length * averageCharWidth),
+      MapView.MAX_LABEL_FONT_PX,
+    );
+    if (fontSize < MapView.MIN_LABEL_FONT_PX) return;
+
+    this.context.font = `bold ${fontSize}px sans-serif`;
+    this.context.textAlign = "center";
+    this.context.textBaseline = "middle";
+    this.context.fillStyle = "black";
+    this.context.fillText(text, (left + right) / 2, (top + bottom) / 2);
+  }
+
+  // ---------- User input ----------
+
+  getPosition(event) {
+    const { left, top } = this.canvas.getBoundingClientRect();
+    return { x: event.clientX - left, y: event.clientY - top };
+  }
+
+  /** Describe a position the way onClick and onHover expect it. */
+  locate(position) {
+    return { ...position, ...this.toLatLng(position) };
+  }
+
+  /** Panning (mouse or one finger), pinch zooming, clicking and hovering. */
+  listenToPointer() {
+    const pressed = new Map(); // pointer id => last known position
+    let isDragging = false;
+
+    // The middle of the pressed fingers, and how far apart they are.
+    const getGesture = () => {
+      const [first, second = first] = pressed.values();
+      return {
+        center: { x: (first.x + second.x) / 2, y: (first.y + second.y) / 2 },
+        spread: Math.max(Math.hypot(first.x - second.x, first.y - second.y), 1),
+      };
+    };
+
+    this.canvas.addEventListener("pointerdown", (event) => {
+      if (event.button !== 0) return;
+      this.canvas.setPointerCapture(event.pointerId);
+      pressed.set(event.pointerId, this.getPosition(event));
+      isDragging = pressed.size > 1;
+    });
+
+    this.canvas.addEventListener("pointermove", (event) => {
+      const position = this.getPosition(event);
+      const previous = pressed.get(event.pointerId);
+      if (!previous) {
+        if (event.pointerType === "mouse") this.onHover(this.locate(position));
+        return;
+      }
+
+      const distance = Math.hypot(
+        position.x - previous.x,
+        position.y - previous.y,
+      );
+      // a click is rarely perfectly still
+      if (!isDragging && distance < MapView.DRAG_THRESHOLD_PX) return;
+
+      isDragging = true;
+      this.canvas.classList.add("dragging");
+      const before = getGesture();
+      pressed.set(event.pointerId, position);
+      const after = getGesture();
+      this.moveView(
+        before.center,
+        after.center,
+        Math.log2(after.spread / before.spread),
+      );
+    });
+
+    const release = (event) => {
+      pressed.delete(event.pointerId);
+      if (pressed.size === 0) this.canvas.classList.remove("dragging");
+    };
+    this.canvas.addEventListener("pointerup", release);
+    this.canvas.addEventListener("pointercancel", release);
+
+    this.canvas.addEventListener("pointerleave", (event) => {
+      if (event.pointerType === "mouse") this.onHover(null);
+    });
+
+    // Browsers send a click after dragging too, so isDragging is only reset by
+    // the next pointerdown.
+    this.canvas.addEventListener("click", (event) => {
+      if (!isDragging) this.onClick(this.locate(this.getPosition(event)));
+    });
+
+    this.canvas.addEventListener("dblclick", (event) => {
+      this.stepZoom(event.shiftKey ? -1 : 1, this.getPosition(event));
+    });
+  }
+
+  listenToWheel() {
+    this.canvas.addEventListener(
+      "wheel",
+      (event) => {
+        event.preventDefault();
+        const isInLines = event.deltaMode === WheelEvent.DOM_DELTA_LINE;
+        const deltaPx =
+          event.deltaY * (isInLines ? MapView.WHEEL_PX_PER_LINE : 1);
+        // browsers report pinching on a trackpad as ctrl + wheel
+        const pxPerZoomLevel = event.ctrlKey
+          ? MapView.TRACKPAD_PINCH_PX_PER_ZOOM_LEVEL
+          : MapView.WHEEL_PX_PER_ZOOM_LEVEL;
+        const position = this.getPosition(event);
+        this.moveView(
+          position,
+          position,
+          clamp(-deltaPx / pxPerZoomLevel, -1, 1),
+        );
+      },
+      { passive: false },
+    );
+  }
+
+  listenToKeyboard() {
+    const pan = (x, y) =>
+      this.moveView(
+        { x: x * MapView.KEYBOARD_PAN_PX, y: y * MapView.KEYBOARD_PAN_PX },
+        { x: 0, y: 0 },
+      );
+    const actions = {
+      ArrowLeft: () => pan(-1, 0),
+      ArrowRight: () => pan(1, 0),
+      ArrowUp: () => pan(0, -1),
+      ArrowDown: () => pan(0, 1),
+      "+": () => this.stepZoom(1),
+      "=": () => this.stepZoom(1),
+      "-": () => this.stepZoom(-1),
+      _: () => this.stepZoom(-1),
+    };
+
+    this.canvas.addEventListener("keydown", (event) => {
+      // leave browser shortcuts alone, such as ctrl and +
+      if (event.ctrlKey || event.metaKey || event.altKey) return;
+      const action = actions[event.key];
+      if (!action) return;
+      event.preventDefault();
+      action();
+    });
+  }
+}
 
 const ZOOM_TO_H3_RES_CORRESPONDENCE = {
   4: 0,
@@ -45,30 +538,73 @@ const ZOOM_TO_H3_RES_CORRESPONDENCE = {
 
 const H3_RES_TO_ZOOM_CORRESPONDENCE = {};
 for (const [zoom, res] of Object.entries(ZOOM_TO_H3_RES_CORRESPONDENCE)) {
-  H3_RES_TO_ZOOM_CORRESPONDENCE[res] = zoom;
+  H3_RES_TO_ZOOM_CORRESPONDENCE[res] = Number(zoom);
 }
 
-const getH3ResForMapZoom = (mapZoom) => {
-  return (
-    ZOOM_TO_H3_RES_CORRESPONDENCE[mapZoom] ?? Math.floor((mapZoom - 1) * 0.7)
-  );
+const MIN_ZOOM = 4;
+const MAX_ZOOM = 24;
+
+const getH3ResForMapZoom = (mapZoom) =>
+  ZOOM_TO_H3_RES_CORRESPONDENCE[Math.round(mapZoom)];
+
+const CELL_STYLE = {
+  fillColor: "rgba(51, 136, 255, 0.2)",
+  strokeColor: "#3388ff",
+  lineWidth: 3,
+};
+const SELECTED_CELL_STYLE = {
+  ...CELL_STYLE,
+  fillColor: "rgba(255, 165, 0, 0.2)",
 };
 
-const h3BoundsToPolygon = (lngLatH3Bounds) => {
-  const coordinates = lngLatH3Bounds.map((c) => [c[0], c[1]]);
-  for (let i = 1; i < coordinates.length; i++) {
-    const prev = coordinates[i - 1];
-    const current = coordinates[i];
-    let lngDiff = current[1] - prev[1];
+/**
+ * Return the ids of all the cells that are at least partially within bounds.
+ */
+const getCellsInBounds = ({ north, south, east, west }, resolution) => {
+  const centerLat = (north + south) / 2;
+  const centerLng = (east + west) / 2;
 
-    if (lngDiff < -180) {
-      current[1] += 360;
-    } else if (lngDiff > 180) {
-      current[1] -= 360;
+  // H3 misinterprets polygons wider than 180 degrees, so each half of the area
+  // is handled separately.
+  const getCellsBetween = (fromLng, toLng) =>
+    h3.polygonToCells(
+      [
+        [south, fromLng],
+        [north, fromLng],
+        [north, toLng],
+        [south, toLng],
+      ],
+      resolution,
+    );
+
+  const cells = [
+    ...getCellsBetween(west, centerLng),
+    ...getCellsBetween(centerLng, east),
+    // in case the area is too small to contain the center of any cell
+    h3.latLngToCell(centerLat, centerLng, resolution),
+  ];
+
+  // polygonToCells only returns the cells that have their center in the polygon.
+  // Adding all neighbors covers the edges as well.
+  return [...new Set(cells.flatMap((h3id) => h3.gridDisk(h3id, 1)))];
+};
+
+/**
+ * Cells at the antimeridian have longitudes close to both -180 and 180. Shift
+ * them by 360 degrees where needed, so that the polygon is contiguous and on the
+ * same side of the world as nearLng.
+ */
+const h3BoundsToPolygon = (h3Bounds, nearLng) => {
+  let previousLng = nearLng;
+  return h3Bounds.map(([lat, lng]) => {
+    if (lng - previousLng > 180) {
+      lng -= 360;
+    } else if (lng - previousLng < -180) {
+      lng += 360;
     }
-  }
-  coordinates.push(coordinates[0]); // "close" the polygon
-  return coordinates;
+    previousLng = lng;
+    return [lat, lng];
+  });
 };
 
 /**
@@ -89,6 +625,11 @@ const parseQueryString = () => {
 
 const queryParams = parseQueryString();
 
+const getNumericQueryParam = (name, defaultValue) => {
+  const value = parseFloat(queryParams[name]);
+  return Number.isFinite(value) ? value : defaultValue;
+};
+
 const copyToClipboard = (text) => {
   const dummy = document.createElement("textarea");
   document.body.appendChild(dummy);
@@ -98,6 +639,9 @@ const copyToClipboard = (text) => {
   document.body.removeChild(dummy);
 };
 
+let map;
+let visibleCells = []; // { h3id, polygon } objects
+
 var app = new Vue({
   el: "#app",
 
@@ -106,6 +650,7 @@ var app = new Vue({
     gotoLatLon: undefined,
     currentH3Res: undefined,
     useIntegerFormat: !!queryParams.useIntegerFormat,
+    tooltip: null,
   },
 
   computed: {},
@@ -149,70 +694,66 @@ var app = new Vue({
       return totalLength / edgeCount;
     },
 
-    updateMapDisplay: function () {
-      if (hexLayer) {
-        hexLayer.remove();
-      }
+    updateVisibleCells: function () {
+      this.currentH3Res = getH3ResForMapZoom(map.zoom);
+      this.tooltip = null; // there may be another cell under the mouse now
 
-      hexLayer = L.layerGroup().addTo(map);
+      visibleCells = getCellsInBounds(map.getBounds(), this.currentH3Res).map(
+        (h3id) => ({
+          h3id,
+          polygon: h3BoundsToPolygon(h3.cellToBoundary(h3id), map.lng),
+        }),
+      );
+    },
 
-      const zoom = map.getZoom();
-      this.currentH3Res = getH3ResForMapZoom(zoom);
-      const { _southWest: sw, _northEast: ne } = map.getBounds();
-
-      const boundsPolygon = [
-        [sw.lat, sw.lng],
-        [ne.lat, sw.lng],
-        [ne.lat, ne.lng],
-        [sw.lat, ne.lng],
-        [sw.lat, sw.lng],
-      ];
-
-      const h3s = h3.polygonToCells(boundsPolygon, this.currentH3Res);
-
-      for (const h3id of h3s) {
-        const polygonLayer = L.layerGroup().addTo(hexLayer);
-
+    drawCells: function () {
+      for (const { h3id, polygon } of visibleCells) {
         const isSelected = h3id === this.searchH3Id;
-
-        const style = isSelected ? { fillColor: "orange" } : {};
-
-        const h3Bounds = h3.cellToBoundary(h3id);
-        const averageEdgeLength =
-          this.computeAverageEdgeLengthInMeters(h3Bounds);
-        const cellArea = h3.cellArea(h3id, "m2");
-        const h3idInt = this.h3ToInteger(h3id);
-
-        const tooltipText = `
-                Cell ID (str): <b>${h3id}</b>
-                <br />
-                Cell ID (int): <b>${h3idInt}</b>
-                <br />
-                Average edge length (m): <b>${averageEdgeLength.toLocaleString()}</b>
-                <br />
-                Cell area (m²): <b>${cellArea.toLocaleString()}</b>
-                `;
-
-        const h3Polygon = L.polygon(h3BoundsToPolygon(h3Bounds), style)
-          .on("click", () =>
-            copyToClipboard(this.useIntegerFormat ? h3idInt : h3id),
-          )
-          .bindTooltip(tooltipText)
-          .addTo(polygonLayer);
-
-        // less SVG, otherwise perf is bad
-        if (Math.random() > 0.8 || isSelected) {
-          var svgElement = document.createElementNS(
-            "http://www.w3.org/2000/svg",
-            "svg",
-          );
-          svgElement.setAttribute("xmlns", "http://www.w3.org/2000/svg");
-          svgElement.setAttribute("viewBox", "0 0 200 200");
-          svgElement.innerHTML = `<text x="20" y="70" class="h3Text">${h3id}</text>`;
-          var svgElementBounds = h3Polygon.getBounds();
-          L.svgOverlay(svgElement, svgElementBounds).addTo(polygonLayer);
-        }
+        map.drawPolygon(polygon, isSelected ? SELECTED_CELL_STYLE : CELL_STYLE);
       }
+      for (const { h3id, polygon } of visibleCells) {
+        map.drawLabel(h3id, polygon);
+      }
+    },
+
+    showTooltip: function ({ lat, lng, x, y }) {
+      const h3id = h3.latLngToCell(lat, lng, this.currentH3Res);
+      const averageEdgeLength = this.computeAverageEdgeLengthInMeters(
+        h3.cellToBoundary(h3id),
+      );
+
+      // place it next to the mouse, on the side that has more space
+      const gap = 12;
+      const translateX =
+        x > map.width / 2 ? `calc(-100% - ${gap}px)` : `${gap}px`;
+      const translateY =
+        y > map.height / 2 ? `calc(-100% - ${gap}px)` : `${gap}px`;
+
+      this.tooltip = {
+        h3id,
+        h3idInt: this.h3ToInteger(h3id),
+        averageEdgeLength: averageEdgeLength.toLocaleString(),
+        cellArea: h3.cellArea(h3id, "m2").toLocaleString(),
+        style: {
+          left: `${x}px`,
+          top: `${y}px`,
+          transform: `translate(${translateX}, ${translateY})`,
+        },
+      };
+    },
+
+    onMapHover: function (location) {
+      if (location) {
+        this.showTooltip(location);
+      } else {
+        this.tooltip = null;
+      }
+    },
+
+    onMapClick: function (location) {
+      this.showTooltip(location); // touch screens have no hover
+      const { h3id, h3idInt } = this.tooltip;
+      copyToClipboard(this.useIntegerFormat ? h3idInt : h3id);
     },
 
     gotoLocation: function () {
@@ -225,11 +766,7 @@ var app = new Vue({
         lon <= 180 &&
         lon >= -180
       ) {
-        map.setView(
-          [lat, lon],
-          undefined, // don't change zoom level
-          { animate: true },
-        );
+        map.setView({ lat, lng: lon });
       }
     },
 
@@ -239,57 +776,36 @@ var app = new Vue({
         return;
       }
       this.searchH3Id = normalizedId;
-      const h3Boundary = h3.cellToBoundary(this.searchH3Id);
 
-      let bounds = undefined;
-
-      for (const [lat, lng] of h3Boundary) {
-        if (bounds === undefined) {
-          bounds = new L.LatLngBounds([lat, lng], [lat, lng]);
-        } else {
-          bounds.extend([lat, lng]);
-        }
-      }
-
-      map.fitBounds(bounds);
-
-      const newZoom =
-        H3_RES_TO_ZOOM_CORRESPONDENCE[h3.getResolution(this.searchH3Id)];
-      map.setZoom(newZoom);
+      const [lat, lng] = h3.cellToLatLng(normalizedId);
+      const zoom = H3_RES_TO_ZOOM_CORRESPONDENCE[h3.getResolution(normalizedId)];
+      map.setView({ lat, lng, zoom });
     },
   },
 
-  beforeMount() {},
-
   mounted() {
-    document.addEventListener("DOMContentLoaded", () => {
-      const southWest = L.latLng(-90, -179.999);
-      const northEast = L.latLng(90, 179.999);
-      const bounds = L.latLngBounds(southWest, northEast);
-      map = L.map("mapid", { maxBounds: bounds });
-
-      L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
-        minZoom: 4,
-        maxNativeZoom: 19,
-        maxZoom: 24,
-        attribution:
-          '&copy; <a href="https://openstreetmap.org/copyright">OpenStreetMap contributors</a>',
-      }).addTo(map);
-
-      const initialLat = queryParams.lat ?? 0;
-      const initialLng = queryParams.lng ?? 0;
-      const initialZoom = queryParams.zoom ?? 5;
-      map.setView([initialLat, initialLng], initialZoom);
-      // Leaflet also fires "moveend" after zooming
-      map.on("moveend", this.updateMapDisplay);
-
-      const { h3 } = queryParams;
-      if (h3) {
-        this.searchH3Id = h3;
-        window.setTimeout(() => this.findH3(), 50);
-      }
-
-      this.updateMapDisplay();
+    map = new MapView(document.getElementById("mapid"), {
+      tileUrl: (z, x, y) => `https://tile.openstreetmap.org/${z}/${x}/${y}.png`,
+      attribution:
+        '&copy; <a href="https://openstreetmap.org/copyright">OpenStreetMap contributors</a>',
+      minZoom: MIN_ZOOM,
+      maxZoom: MAX_ZOOM,
+      maxTileZoom: 19,
     });
+    map.onViewChange = this.updateVisibleCells;
+    map.onDraw = this.drawCells;
+    map.onHover = this.onMapHover;
+    map.onClick = this.onMapClick;
+
+    map.setView({
+      lat: getNumericQueryParam("lat", 0),
+      lng: getNumericQueryParam("lng", 0),
+      zoom: getNumericQueryParam("zoom", 5),
+    });
+
+    if (queryParams.h3) {
+      this.searchH3Id = queryParams.h3;
+      this.findH3();
+    }
   },
 });
