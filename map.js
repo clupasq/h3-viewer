@@ -706,7 +706,7 @@ const parseQueryString = () => {
   const queryString = window.location.search;
   const query = {};
   const pairs = (
-    queryString[0] === "?" ? queryString.substr(1) : queryString
+    queryString[0] === "?" ? queryString.slice(1) : queryString
   ).split("&");
   for (let i = 0; i < pairs.length; i++) {
     const pair = pairs[i].split("=");
@@ -724,13 +724,34 @@ const getNumericQueryParam = (name, defaultValue) => {
 
 const getElement = (id) => document.getElementById(id);
 
-const copyToClipboard = (text) => {
-  const dummy = document.createElement("textarea");
-  document.body.appendChild(dummy);
-  dummy.value = text;
-  dummy.select();
-  document.execCommand("copy");
-  document.body.removeChild(dummy);
+const copyToClipboard = async (text) => {
+  if (navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      // fall through
+    }
+  }
+
+  const textarea = document.createElement("textarea");
+  textarea.value = text;
+  textarea.setAttribute("readonly", "");
+  textarea.style.position = "fixed";
+  textarea.style.opacity = "0";
+  textarea.style.pointerEvents = "none";
+
+  document.body.appendChild(textarea);
+  textarea.select();
+  textarea.setSelectionRange(0, text.length); // helps on iOS Safari
+
+  try {
+    return document.execCommand("copy");
+  } catch {
+    return false;
+  } finally {
+    document.body.removeChild(textarea);
+  }
 };
 
 let map;
