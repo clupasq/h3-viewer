@@ -710,15 +710,21 @@ const parseQueryString = () => {
   ).split("&");
   for (let i = 0; i < pairs.length; i++) {
     const pair = pairs[i].split("=");
-    query[decodeURIComponent(pair[0])] = decodeURIComponent(pair[1] || "");
+    query[decodeURIComponent(pair[0]).toLowerCase()] = decodeURIComponent(
+      pair[1] || "",
+    );
   }
   return query;
 };
 
 const queryParams = parseQueryString();
 
+const getStringParam = (name, defaultValue) => {
+  return queryParams[name.toLowerCase()] || defaultValue;
+};
+
 const getNumericQueryParam = (name, defaultValue) => {
-  const value = parseFloat(queryParams[name]);
+  const value = parseFloat(getStringParam(name, defaultValue));
   return Number.isFinite(value) ? value : defaultValue;
 };
 
@@ -765,8 +771,8 @@ const app = {
   searchH3Id: "",
   gotoLatLon: "",
   currentH3Res: undefined,
-  useIntegerFormat: !!queryParams.useIntegerFormat,
-  showCellIds: !!queryParams.showCellIds,
+  useIntegerFormat: !!getStringParam("useIntegerFormat"),
+  showCellIds: !!getStringParam("showCellIds"),
   hoveredH3Id: null,
   selectedH3Id: null, // it was clicked or searched
 
@@ -1022,8 +1028,10 @@ const app = {
       zoom: getNumericQueryParam("zoom", 5),
     });
 
-    if (queryParams.h3) {
-      this.searchH3Id = queryParams.h3;
+    const h3 = getStringParam("h3");
+
+    if (h3) {
+      this.searchH3Id = h3;
       this.findH3();
     }
   },
